@@ -2,10 +2,180 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Document</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Audio Visualizer</title>
+    <style>
+        * { box-sizing: border-box; }
+        html, body { height: 100%; margin: 0; }
+        body {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            padding: 24px;
+            background: #14122b;
+            color: #eeeaff;
+            font-family: system-ui, sans-serif;
+        }
+        header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+        h1 { margin: 0; font-size: 1.25rem; margin-right: auto; }
+        #name { margin: 0; opacity: 0.75; overflow-wrap: anywhere; }
+        label[for="file"] {
+            background: #eeeaff;
+            color: #14122b;
+            padding: 10px 18px;
+            border-radius: 6px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        details { position: relative; }
+        summary { cursor: pointer; }
+        .panel {
+            position: left;
+            right: 0;
+            top: 30px;
+            width: 300px;
+            display: grid;
+            gap: 12px;
+            padding: 16px;
+        }
+        .panel label { display: flex; align-items: center; gap: 12px; }
+        .panel input { margin: 0 0 0 auto; }
+        .panel input[type="range"] { width: 130px; }
+        #file { position: absolute; opacity: 0; width: 1px; height: 1px; }
+        #file:focus-visible + label { outline: 3px solid #ffb454; outline-offset: 3px; }
+        canvas { flex: 1; width: 100%; min-height: 0; }
+        audio { width: 100%; }
+    </style>
 </head>
 <body>
-    
+    <header>
+        <h1>Audio Visualizer</h1>
+        <input type="file" id="file" accept="audio/*">
+        <label for="file">Choose a song</label>
+    </header>
+    <details>
+    <summary>Settings</summary>
+    <div class="panel">
+        <label>Bars <input type="range" id="bars" min="16" max="128" value="64"></label>
+        <label>Smoothing <input type="range" id="smoothing" min="0" max="0.95" step="0.05" value="0.75"></label>
+        <label>Left color <input type="color" id="color1" value="#ff4da6"></label>
+        <label>Right color <input type="color" id="color2" value="#33e0d0"></label>
+        <label>Reflection <input type="checkbox" id="reflect" checked></label>
+        <label>Caps <input type="checkbox" id="caps" checked></label>
+    </div>
+    </details>
+    <p id="name" aria-live="polite">Choose a song, or drag one onto this page.</p>
+    <canvas id="canvas"></canvas>
+    <audio id="audio" controls></audio>
+
+    <script>
+        const file = document.getElementById("file");
+        const audio = document.getElementById("audio");
+        const canvas = document.getElementById("canvas");
+        const nameText = document.getElementById("name");
+        const ctx = canvas.getContext("2d");
+
+        const $ = (id) => document.getElementById(id);
+        let BARS = Number($("bars").value);
+        let peaks = new Array(BARS).fill(0);
+
+        $("bars").oninput = (e) => {
+            BARS = Number(e.target.value);
+            peaks = new Array(BARS).fill(0);
+        };
+        $("smoothing").oninput = (e) => {
+            if (analyzer) analyzer.smoothingTimeConstant = Number(e.target.value);
+        };
+
+        let audioCtx, analyzer, data;
+
+        function loadSong(song) {
+            if (!song) return;
+            if (!song.type.startsWith("audio/")) {
+                nameText.textContent = "That isn't an audio file";
+                return;
+            }
+            if (audio.src) URL.revokeObjectURL(audio.src);
+            audio.src = URL.createObjectURL(song);
+            nameText.textContent = song.name;
+            audio.play().catch(() => {});
+        }
+
+        file.onchange = () => loadSong(file.files[0]);
+        document.ondragover = (e) => e.preventDefault();
+        document.ondrop = (e) => {
+            e.preventDefault();
+            loadSong(e.dataTransfer.files[0]);
+        };
+        audio.onerror = () => nameText.textContent = "This browser can't play that file";
+
+        audio.onplay = () => {
+            if (!audioCtx) {
+                audioCtx = new AudioContext();
+                const source = audioCtx.createMediaElementSource(audio);
+                analyzer = audioCtx.createAnalyser();
+                analyzer.fftSize = 4096;
+                analyzer.smoothingTimeConstant = Number($("smoothing").value);
+                source.connect(analyzer);
+                analyzer.connect(audioCtx.destination);
+                data = new Uint8Array(analyzer.frequencyBinCount);
+                draw();
+            }
+            audioCtx.resume();
+        };
+
+        function resize() {
+            const scale = window.devicePixelRatio || 1;
+            canvas.width = canvas.clientWidth * scale;
+            canvas.height = canvas.clientHeight * scale;
+        }
+        new ResizeObserver(resize).observe(canvas);
+
+        function level(i) {
+            const hzPerBin = audioCtx.sampleRate / analyzer.fftSize;
+            const lowest = 40, highest = 16000;
+            const from = lowest * (highest / lowest) ** (i / BARS);
+            const to = lowest * (highest / lowest) ** ((i + 1) / BARS);
+            const start = Math.floor(from / hzPerBin);
+            const end = Math.max(start + 1, Math.floor(to / hzPerBin));
+            let max = 0;
+            for (let b = start; b < end; b++) max = Math.max(max, data[b]);
+            return max / 255;
+        }
+
+        function draw() {
+            requestAnimationFrame(draw);
+            analyzer.getByteFrequencyData(data);
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            const slot = canvas.width / BARS;
+            const width = slot * 0.7;
+            const floor = canvas.height * 0.75;
+            const cap = Math.max(2, canvas.height * 0.008);
+            const gradient = ctx.createLinearGradient(0, 0, canvas.width, 0);
+            gradient.addColorStop(0, $("color1").value);
+            gradient.addColorStop(1, $("color2").value);
+            ctx.fillStyle = gradient;
+
+            for (let i = 0; i < BARS; i++) {
+                const value = level(i);
+                const height = value * (floor - cap * 2);
+                const x = i * slot + (slot - width) / 2;
+                peaks[i] = Math.max(value, peaks[i] - 0.006);
+
+                ctx.fillRect(x, floor - height, width, height);
+
+                if ($("caps").checked) {
+                    ctx.fillRect(x, floor - peaks[i] * (floor - cap * 2) - cap, width, cap);
+                }
+
+                if ($("reflect").checked) {
+                    ctx.globalAlpha = 0.2;
+                    ctx.fillRect(x, floor + cap, width, height / 3);
+                    ctx.globalAlpha = 1;
+                }
+            }
+        }
+    </script>
 </body>
 </html>
